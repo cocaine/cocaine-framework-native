@@ -48,6 +48,11 @@ public:
         return m_logger;
     }
 
+    cocaine::io::reactor_t::native_type&
+    get_reactor_native() {
+        return m_ioservice.native();
+    }
+
 private:
     cocaine::io::reactor_t& m_ioservice;
     uint16_t m_resolver_port;
