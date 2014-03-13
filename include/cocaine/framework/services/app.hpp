@@ -60,6 +60,16 @@ struct app_service_t :
 
         return call<io::app::enqueue>(event, io::literal { buffer.data(), buffer.size() }, tag);
     }
+
+    service_traits<io::app::enqueue>::future_type
+    enqueue_prepacked(const std::string& event, const msgpack::sbuffer& buffer) {
+        return call<io::app::enqueue>(event, io::literal { buffer.data(), buffer.size() });
+    }
+
+    service_traits<io::app::enqueue>::future_type
+    enqueue_prepacked(const std::string& event, const msgpack::sbuffer& buffer, const std::string& tag) {
+        return call<io::app::enqueue>(event, io::literal { buffer.data(), buffer.size() }, tag);
+    }
 };
 
 }} // namespace cocaine::framework
