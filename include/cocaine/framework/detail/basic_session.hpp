@@ -36,22 +36,29 @@ namespace cocaine { namespace framework {
 
 
 /// Represents resumable session implementation.
-/*!
- * \note I can't guarantee lifetime safety in other way than by making this class living as shared
- * pointer. The reason is: in particular case the connection's event loop runs in a separate
- * thread, other in that the connection itself lives.
- * Thus no one can guarantee that all asynchronous operations are completed before the connection
- * instance be destroyed.
- *
- * \internal
- * \threadsafe
- */
-class basic_session_t : public std::enable_shared_from_this<basic_session_t> {
+///
+/// \note I can't guarantee lifetime safety in other way than by making this class living as shared
+/// pointer. The reason is: in particular case the connection's event loop runs in a separate
+/// thread, other in that the connection itself lives.
+/// Thus no one can guarantee that all asynchronous operations are completed before the connection
+/// instance be destroyed.
+///
+/// \internal
+/// \threadsafe
+class basic_session_t:
+    public std::enable_shared_from_this<basic_session_t>
+{
+    /// Transport types.
+    ///
+    /// We use the pure ASIO internally, because Cocaine API uses and exports it.
     typedef asio::ip::tcp protocol_type;
     typedef protocol_type::socket socket_type;
     typedef io::channel<protocol_type, io::encoder_t, detail::decoder_t> transport_type;
 
-    typedef std::unordered_map<std::uint64_t, std::shared_ptr<shared_state_t>> channel_map_type;
+    typedef std::unordered_map<
+        std::uint64_t,
+        std::shared_ptr<shared_state_t>
+    > channel_map_type;
 
     class push_t;
 
@@ -128,26 +135,24 @@ public:
     void
     cancel();
 
-    /*!
-     * Sends an invocation event and creates a new channel accociated with it.
-     *
-     * \note if the future returned throws an exception that means that the data will never be
-     * received, but if it doesn't - the data is not guaranteed to be received. It is possible for
-     * the other end of connection to hang up immediately after the future returns ok.
-     *
-     * If you send a **mute** event, there is no way to obtain guarantees of successful message
-     * transporting.
-     *
-     * \threadsafe
-     */
-    auto invoke(std::function<io::encoder_t::message_type(std::uint64_t)> encoder)
-        -> task<invoke_result>::future_type;
+    /// Sends an invocation event and creates a new channel accociated with it.
+    ///
+    /// \note if the future returned throws an exception that means that the data will never be
+    /// received, but if it doesn't - the data is not guaranteed to be received. It is possible for
+    /// the other end of connection to hang up immediately after the future returns ok.
+    ///
+    /// If you send a **mute** event, there is no way to obtain guarantees of successful message
+    /// transporting.
+    ///
+    /// \threadsafe
+    future<invoke_result>
+    invoke(const std::function<io::encoder_t::message_type(std::uint64_t, io::encoder_t&)>& message_getter);
 
     /// TODO: Implement: invoke_mute - sends an invoke event without channel creation.
 
     /// Sends an event without creating a new channel.
     future<void>
-    push(io::encoder_t::message_type&& message);
+    push(const std::function<io::encoder_t::message_type(io::encoder_t&)>& message_getter);
 
     /*!
      * Unsubscribes a channel with the given span.

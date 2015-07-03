@@ -17,6 +17,7 @@
 #include "cocaine/framework/detail/worker/session.hpp"
 
 #include <cocaine/traits/enum.hpp>
+#include <cocaine/idl/streaming.hpp>
 
 #include "cocaine/framework/scheduler.hpp"
 #include "cocaine/framework/worker/error.hpp"
@@ -39,20 +40,21 @@ const boost::posix_time::time_duration DISOWN_TIMEOUT = boost::posix_time::secon
 //! \note single shot.
 template<class Session>
 class worker_session_t::push_t : public std::enable_shared_from_this<push_t<Session>> {
-    io::encoder_t::message_type message;
+    std::function<io::encoder_t::message_type(io::encoder_t&)> message_getter;
     std::shared_ptr<Session> session;
     task<void>::promise_type h;
 
 public:
-    explicit push_t(io::encoder_t::message_type&& message, std::shared_ptr<Session> session, task<void>::promise_type&& h) :
-        message(std::move(message)),
+    explicit push_t(const std::function<io::encoder_t::message_type(io::encoder_t&)>& message_getter, std::shared_ptr<Session> session, task<void>::promise_type&& h) :
+        message_getter(message_getter),
         session(session),
         h(std::move(h))
     {}
 
     void operator()() {
-        if (session->channel) {
-            session->channel->writer->write(message, std::bind(&push_t::on_write, this->shared_from_this(), ph::_1));
+        auto transport = session->transport.synchronize();
+        if (*transport) {
+            (*transport)->writer->write(message_getter((*transport)->writer->get_encoder()), std::bind(&push_t::on_write, this->shared_from_this(), ph::_1));
         } else {
             h.set_exception(std::system_error(asio::error::not_connected));
         }
@@ -76,34 +78,63 @@ worker_session_t::worker_session_t(dispatch_t& dispatch, scheduler_t& scheduler,
     scheduler(scheduler),
     executor(std::move(executor)),
     message(boost::none),
+    counter(0),
     heartbeat_timer(scheduler.loop().loop),
     disown_timer(scheduler.loop().loop)
 {}
-
-void worker_session_t::connect(std::string endpoint, std::string uuid) {
+void
+worker_session_t::connect(const endpoint_type& endpoint) {
     std::unique_ptr<protocol_type::socket> socket(new protocol_type::socket(scheduler.loop().loop));
-    socket->connect(protocol_type::endpoint(endpoint));
+    socket->connect(endpoint);
 
-    channel.reset(new channel_type(std::move(socket)));
+    transport->reset(new transport_type(std::move(socket)));
+}
 
+void
+worker_session_t::run(const std::string& uuid) {
     handshake(uuid);
     inhale();
     exhale();
 
-    channel->reader->read(message, std::bind(&worker_session_t::on_read, shared_from_this(), ph::_1));
+    (*transport.synchronize())->reader->read(message, std::bind(&worker_session_t::on_read, shared_from_this(), ph::_1));
+}
+
+future<void>
+worker_session_t::push(const std::function<io::encoder_t::message_type(io::encoder_t&)>& message_getter) {
+    promise<void> pr;
+    auto fr = pr.get_future();
+
+    scheduler(
+        std::bind(
+            &push_t<worker_session_t>::operator(),
+            std::make_shared<push_t<worker_session_t>>(
+                std::move(message_getter), shared_from_this(), std::move(pr)
+            )
+        )
+    );
+
+    return fr;
+}
+
+void
+worker_session_t::revoke(std::uint64_t span) {
+    CF_DBG("revoking span %llu channel", CF_US(span));
+
+    channels->erase(span);
 }
 
 void worker_session_t::handshake(const std::string& uuid) {
     CF_DBG("<- Handshake");
 
-    push(io::encoded<io::rpc::handshake>(CONTROL_CHANNEL_ID, uuid));
+    push(std::bind(&worker_session_t::encode<io::worker::handshake, std::string>, CONTROL_CHANNEL_ID, std::placeholders::_1, uuid));
 }
 
-void worker_session_t::terminate(io::rpc::terminate::code code, std::string reason) {
+void worker_session_t::terminate(int code, std::string reason) {
     CF_DBG("<- Terminate [%d, %s]", code, reason.c_str());
 
-    push(io::encoded<io::rpc::terminate>(CONTROL_CHANNEL_ID, code, std::move(reason)))
+    push(std::bind(&worker_session_t::encode<io::worker::terminate, int, std::string>, CONTROL_CHANNEL_ID, std::placeholders::_1, code, std::move(reason)))
         .then(std::bind(&worker_session_t::on_terminate, shared_from_this(), ph::_1));
+    // TODO: This is shit!
 }
 
 void worker_session_t::on_terminate(task<void>::future_move_type) {
@@ -125,7 +156,7 @@ void worker_session_t::exhale(const std::error_code& ec) {
 
     CF_DBG("<- ♥");
 
-    push(io::encoded<io::rpc::heartbeat>(CONTROL_CHANNEL_ID));
+    push(std::bind(&worker_session_t::encode<io::worker::heartbeat>, CONTROL_CHANNEL_ID, std::placeholders::_1));
 
     heartbeat_timer.expires_from_now(HEARTBEAT_TIMEOUT);
     heartbeat_timer.async_wait(std::bind(&worker_session_t::exhale, shared_from_this(), ph::_1));
@@ -144,27 +175,6 @@ void worker_session_t::on_disown(const std::error_code& ec) {
     throw disowned_error(DISOWN_TIMEOUT.seconds());
 }
 
-auto worker_session_t::push(std::uint64_t span, io::encoder_t::message_type&& message) -> task<void>::future_type {
-    auto channels = this->channels.synchronize();
-    auto it = channels->find(span);
-    if (it == channels->end()) {
-        return make_ready_future<void>::error(
-            std::runtime_error("trying to send message through non-registered channel")
-        );
-    }
-
-    return push(std::move(message));
-}
-
-auto worker_session_t::push(io::encoder_t::message_type&& message) -> task<void>::future_type {
-    task<void>::promise_type promise;
-    auto future = promise.get_future();
-
-    scheduler(std::bind(&push_t<worker_session_t>::operator(),
-                        std::make_shared<push_t<worker_session_t>>(std::move(message), shared_from_this(), std::move(promise))));
-    return future;
-}
-
 void worker_session_t::on_read(const std::error_code& ec) {
     CF_DBG("read event: %s", CF_EC(ec));
 
@@ -176,7 +186,7 @@ void worker_session_t::on_read(const std::error_code& ec) {
     process();
 
     CF_DBG("waiting for more data ...");
-    channel->reader->read(message, std::bind(&worker_session_t::on_read, this, ph::_1));
+    (*transport.synchronize())->reader->read(message, std::bind(&worker_session_t::on_read, this, ph::_1));
 }
 
 void worker_session_t::on_error(const std::error_code& ec) {
@@ -190,46 +200,76 @@ void worker_session_t::on_error(const std::error_code& ec) {
     channels->clear();
 }
 
-void worker_session_t::revoke(std::uint64_t span) {
-    CF_DBG("revoking span %llu channel", CF_US(span));
-
-    channels->erase(span);
-}
-
 void worker_session_t::process() {
     CF_DBG("event %llu, span %llu", CF_US(message.type()), CF_US(message.span()));
 
-    const auto id = message.type();
-    switch (id) {
-    case (io::event_traits<io::rpc::handshake>::id):
-        process_handshake();
+    const auto id   = message.type();
+    const auto span = message.span();
+
+    switch (span) {
+    case 0:
+        CF_DBG("dropping 0 channel message - the specified channel number is forbidden");
         break;
-    case (io::event_traits<io::rpc::heartbeat>::id):
+    case 1:
+        process_control(id);
+        break;
+    default:
+        process_rpc(id, span);
+    };
+}
+
+void
+worker_session_t::process_control(std::uint64_t id) {
+    switch (id) {
+    case (io::event_traits<io::worker::heartbeat>::id):
         process_heartbeat();
         break;
-    case (io::event_traits<io::rpc::terminate>::id):
+    case (io::event_traits<io::worker::terminate>::id):
         process_terminate();
-        break;
-    case (io::event_traits<io::rpc::invoke>::id):
-        process_invoke();
-        break;
-    case (io::event_traits<io::rpc::chunk>::id):
-        process_chunk();
-        break;
-    case (io::event_traits<io::rpc::error>::id):
-        process_error();
-        break;
-    case (io::event_traits<io::rpc::choke>::id):
-        process_choke();
         break;
     default:
         throw invalid_protocol_type(id);
     }
 }
 
-void worker_session_t::process_handshake() {
-    CF_DBG("-> Handshake");
-    CF_WRN("invalid protocol: the runtime should never send handshake event");
+void
+worker_session_t::process_rpc(std::uint64_t id, std::uint64_t span) {
+    std::map<std::uint64_t, std::shared_ptr<shared_state_t>>::const_iterator lb, ub;
+
+    channels.apply([&](std::map<std::uint64_t, std::shared_ptr<shared_state_t>>& channels) {
+        std::tie(lb, ub) = channels.equal_range(span);
+
+        if (lb == ub) {
+            if (span <= counter) {
+                CF_DBG("dropping %llu channel message - the specified channel was revoked", CF_US(span));
+            } else {
+                if (id == io::event_traits<io::worker::rpc::invoke>::id) {
+                    counter = span;
+                    process_invoke(channels);
+                } else {
+                    throw invalid_protocol_type(id);
+                }
+            }
+        } else {
+            typedef io::protocol<io::worker::rpc::invoke::upstream_type>::scope protocol;
+
+            switch (id) {
+            case (io::event_traits<protocol::chunk>::id):
+                lb->second->put(std::move(message));
+                break;
+            case (io::event_traits<protocol::error>::id):
+                lb->second->put(std::move(message));
+                channels.erase(lb);
+                break;
+            case (io::event_traits<protocol::choke>::id):
+                lb->second->put(std::move(message));
+                channels.erase(lb);
+                break;
+            default:
+                throw invalid_protocol_type(id);
+            }
+        }
+    });
 }
 
 void worker_session_t::process_heartbeat() {
@@ -241,13 +281,13 @@ void worker_session_t::process_heartbeat() {
 
 void worker_session_t::process_terminate() {
     CF_DBG("-> Terminate");
-    terminate(io::rpc::terminate::normal, "confirmed");
+    terminate(0, "confirmed");
 }
 
-void worker_session_t::process_invoke() {
+void worker_session_t::process_invoke(std::map<std::uint64_t, std::shared_ptr<shared_state_t>>& channels) {
     std::string event;
     io::type_traits<
-        io::event_traits<io::rpc::invoke>::argument_type
+        io::event_traits<io::worker::rpc::invoke>::argument_type
     >::unpack(message.args(), event);
     CF_DBG("-> Invoke '%s'", event.c_str());
 
@@ -257,7 +297,7 @@ void worker_session_t::process_invoke() {
     auto rx = std::make_shared<basic_receiver_t<worker_session_t>>(id, shared_from_this(), state);
 
     if (auto handler = dispatch.get(event)) {
-        channels->insert(std::make_pair(id, state));
+        channels.insert(std::make_pair(id, state));
         executor([handler, tx, rx](){
             (*handler)(tx, rx);
         });
@@ -265,33 +305,16 @@ void worker_session_t::process_invoke() {
         CF_DBG("event '%s' not found, invoking fallback handler", event.c_str());
         dispatch.fallback()(event, tx, rx);
     }
-}
+	
+    //tracer::trace_restore_scope_t trace_scope;
+    auto trace_id = message.get_header<cocaine::io::headers::trace_id<>>();
+    auto span_id = message.get_header<io::headers::span_id<>>();
+    auto parent_id = message.get_header<io::headers::parent_id<>>();
 
-void worker_session_t::process_chunk() {
-    auto channels = this->channels.synchronize();
-    auto it = channels->find(message.span());
-    if (it == channels->end()) {
-        CF_DBG("received an orphan span %llu type %llu message", CF_US(message.span()), CF_US(message.type()));
-        return;
-    }
+    //if(trace_id && span_id && parent_id) {
+    //    trace_scope.restore("sr", event, trace_id->get_numeric_value(), span_id->get_numeric_value(), parent_id->get_numeric_value());
+    //}
 
-    it->second->put(std::move(message));
-}
-
-void worker_session_t::process_error() {
-    auto channels = this->channels.synchronize();
-    auto it = channels->find(message.span());
-    if (it == channels->end()) {
-        CF_DBG("received an orphan span %llu type %llu message", CF_US(message.span()), CF_US(message.type()));
-        return;
-    }
-
-    it->second->put(std::move(message));
-    channels->erase(it);
-}
-
-void worker_session_t::process_choke() {
-    process_error();
 }
 
 #include "../sender.cpp"
