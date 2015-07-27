@@ -25,14 +25,14 @@
 #include <msgpack/unpack.hpp>
 #include <msgpack/zone.hpp>
 
-#include <cocaine/rpc/asio/header.hpp>
+#include <cocaine/hpack/header.hpp>
 using namespace cocaine::framework;
 
 class decoded_message::impl {
 public:
     impl() {}
 
-    impl(msgpack::object _obj, std::vector<char>&& _storage, std::vector<io::header_t> _headers) :
+    impl(msgpack::object _obj, std::vector<char>&& _storage, std::vector<hpack::header_t> _headers) :
         obj(std::move(_obj)),
         storage(std::move(_storage)),
         headers(std::move(_headers))
@@ -40,14 +40,14 @@ public:
 
     msgpack::object obj;
     std::vector<char> storage;
-    std::vector<io::header_t> headers;
+    std::vector<hpack::header_t> headers;
 };
 
 decoded_message::decoded_message(boost::none_t) :
     d(new impl)
 {}
 
-decoded_message::decoded_message(msgpack::object obj, std::vector<char>&& storage, std::vector<io::header_t> headers) :
+decoded_message::decoded_message(msgpack::object obj, std::vector<char>&& storage, std::vector<hpack::header_t> headers) :
     d(new impl(std::move(obj), std::move(storage), std::move(headers)))
 {}
 
@@ -74,7 +74,7 @@ auto decoded_message::args() const -> const msgpack::object& {
     return d->obj.via.array.ptr[2];
 }
 
-auto decoded_message::get_header(const io::header::data_t& key) const -> boost::optional<io::header_t> {
+auto decoded_message::get_header(const hpack::header::data_t& key) const -> boost::optional<hpack::header_t> {
     for(auto& header : d->headers) {
         if(header.get_name() == key) {
             return boost::make_optional(header);
